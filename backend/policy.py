@@ -2,19 +2,20 @@ ALLOWED_ACTIONS = {
     "CREATE_PAYMENT_LINK",
     "UPDATE_PAYMENT_METHOD",
     "HUMAN_REVIEW",
-    "STOP"
+    "STOP",
 }
 
 
 def validate_decision(
-    action,
-    confidence,
-    amount,
-    attempt_count,
-    payment_status
-):
-
-    if payment_status == "captured":
+    action: str,
+    confidence: float,
+    amount: float,
+    attempt_count: int,
+    payment_status: str,
+    previous_opt_out: bool = False,
+) -> str:
+    """Enforce deterministic safety guardrails over the AI's recommended action."""
+    if payment_status == "captured" or previous_opt_out:
         return "STOP"
 
     if action not in ALLOWED_ACTIONS:

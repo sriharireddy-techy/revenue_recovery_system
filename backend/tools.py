@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
-from backend.models import Payment
+from backend.models import Payment, RecoveryCase
+
 
 def get_payment_details(db: Session, payment_id: str):
     payment = (
@@ -9,9 +10,7 @@ def get_payment_details(db: Session, payment_id: str):
     )
 
     if not payment:
-        return {
-            "error": "Payment not found"
-        }
+        return {"error": "Payment not found"}
 
     return {
         "payment_id": payment.payment_id,
@@ -19,7 +18,7 @@ def get_payment_details(db: Session, payment_id: str):
         "amount": payment.amount,
         "status": payment.status,
         "failure_reason": payment.failure_reason,
-        "attempt_count": payment.attempt_count
+        "attempt_count": payment.attempt_count,
     }
 
 
@@ -29,9 +28,19 @@ def get_customer_history(db: Session, customer_id: str):
         .filter(Payment.customer_id == customer_id)
         .all()
     )
+    opted_out = (
+        db.query(RecoveryCase)
+        .filter(
+            RecoveryCase.customer_id == customer_id,
+            RecoveryCase.last_result == "STOP",
+        )
+        .first()
+        is not None
+    )
 
     return {
         "customer_id": customer_id,
+        "previous_opt_out": opted_out,
         "total_payments": len(payments),
         "payments": [
             {
@@ -39,8 +48,8 @@ def get_customer_history(db: Session, customer_id: str):
                 "amount": payment.amount,
                 "status": payment.status,
                 "failure_reason": payment.failure_reason,
-                "attempt_count": payment.attempt_count
+                "attempt_count": payment.attempt_count,
             }
             for payment in payments
-        ]
+        ],
     }

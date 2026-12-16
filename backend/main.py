@@ -1,52 +1,55 @@
-from fastapi import FastAPI,Depends
-from pydantic import BaseModel
-from backend.database import engine, Base,SessionLocal
-from backend.recovery import determine_action
-from backend.models import AuditLog
+from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy.orm import Session
+
 from backend import models
 from backend.audit import add_audit_log
 from backend.case_service import generate_case_id
-from backend.audit import add_audit_log
-from backend.case_service import generate_case_id
-from backend.state_machine import can_transition
-from backend.recovery_service import run_recovery_analysis
-from fastapi import Depends, HTTPException
-from sqlalchemy.orm import Session
+from backend.database import Base, SessionLocal, engine
+from backend.recovery import determine_action
+from backend.recovery_service import (
+    CaseNotFoundError,
+    InvalidStateError,
+    handle_payment_webhook,
+    resolve_human_review,
+    run_recovery_analysis,
+)
+from backend.schemas import (
+    HumanReviewDecision,
+    PaymentFailure,
+    PaymentWebhookEvent,
+)
+from backend.state_machine import transition_state
 
-    
 Base.metadata.create_all(bind=engine)
+
+
 def get_db():
-    db=SessionLocal()
+    db = SessionLocal()
     try:
-        yield db        
+        yield db
     finally:
         db.close()
+
+
 app = FastAPI(title="RecoverAI")
-
-
-class PaymentFailure(BaseModel):
-    payment_id: str
-    customer_id: str
-    amount: float
-    failure_reason: str
-    attempt_count: int
 
 
 @app.get("/")
 def home():
-    return {
-        "message": "RecoverAI is running"
-    }
+    return {"message": "RecoverAI is running"}
 
 
 @app.post("/payment/failed")
-def payment_failed(payment: PaymentFailure,db: Session=Depends(get_db)):
-     # Check whether payment already exists
+def payment_failed(payment: PaymentFailure, db: Session = Depends(get_db)):
     existing_payment = (
-        db.query(models.Payment).filter(models.Payment.payment_id == payment.payment_id).first())
+        db.query(models.Payment)
+        .filter(models.Payment.payment_id == payment.payment_id)
+        .first()
+    )
 
     if existing_payment:
+        existing_payment.customer_id = payment.customer_id
+        existing_payment.amount = payment.amount
         existing_payment.status = "failed"
         existing_payment.failure_reason = payment.failure_reason
         existing_payment.attempt_count = payment.attempt_count
@@ -57,133 +60,151 @@ def payment_failed(payment: PaymentFailure,db: Session=Depends(get_db)):
             amount=payment.amount,
             status="failed",
             failure_reason=payment.failure_reason,
-            attempt_count=payment.attempt_count
+            attempt_count=payment.attempt_count,
         )
-
         db.add(existing_payment)
+
     db.commit()
-    # Create recovery case
-    case_id = generate_case_id()
 
     action = determine_action(
         payment.amount,
         payment.failure_reason,
-        payment.attempt_count
+        payment.attempt_count,
     )
 
-    case = models.RecoveryCase(
-        case_id=case_id,
-        payment_id=payment.payment_id,
-        customer_id=payment.customer_id,
-        state="RECOVERY_PLANNED",
-        recommended_action=action,
-        attempt_count=payment.attempt_count
+    # Reuse an open recovery case for this payment_id to keep ingestion idempotent.
+    case = (
+        db.query(models.RecoveryCase)
+        .filter(
+            models.RecoveryCase.payment_id == payment.payment_id,
+            models.RecoveryCase.state != "CLOSED",
+        )
+        .first()
     )
 
-    db.add(case)
+    if case:
+        case.recommended_action = action
+        case.attempt_count = payment.attempt_count
+        if case.state == "FAILED":
+            transition_state(case, "RECOVERY_PLANNED")
+    else:
+        case = models.RecoveryCase(
+            case_id=generate_case_id(),
+            payment_id=payment.payment_id,
+            customer_id=payment.customer_id,
+            state="FAILED",
+            recommended_action=action,
+            attempt_count=payment.attempt_count,
+        )
+        transition_state(case, "RECOVERY_PLANNED")
+        db.add(case)
+
     db.commit()
+    db.refresh(case)
 
-    # Record audit event
     add_audit_log(
         db=db,
-        case_id=case_id,
+        case_id=case.case_id,
         event_type="PAYMENT_FAILED",
-        description="Payment failure received",
-        decision=action
+        description=f"Payment failure received ({payment.failure_reason})",
+        decision=action,
     )
+
     return {
-       "payment_id": payment.payment_id,
-        "case_id": case_id,
+        "payment_id": payment.payment_id,
+        "case_id": case.case_id,
         "state": case.state,
-        "recommended_action": action
+        "recommended_action": action,
     }
 
+
+@app.get("/payments")
 @app.get("/payment")
-def get_payment(db: Session=Depends(get_db)):
-    payments=db.query(models.Payment).all()
-    # db.commit()
-    return payments
-@app.get("/recovery/cases")
-def get_recovery_cases(
-    db: Session = Depends(get_db)
-):
-    return db.query(models.RecoveryCase).all()
+def list_payments(db: Session = Depends(get_db)):
+    return db.query(models.Payment).all()
+
 
 @app.get("/payments/{payment_id}")
-def get_payment(
-    payment_id: str,
-    db: Session = Depends(get_db)
-):
-
+def get_payment(payment_id: str, db: Session = Depends(get_db)):
     payment = (
         db.query(models.Payment)
         .filter(models.Payment.payment_id == payment_id)
         .first()
     )
-
     if not payment:
-        return {
-            "error": "Payment not found"
-        }
-
+        raise HTTPException(status_code=404, detail="Payment not found")
     return payment
-@app.get("/recovery/cases/{case_id}")
-def get_recovery_case(
-    case_id: str,
-    db: Session = Depends(get_db)
-):
 
+
+@app.get("/recovery/cases")
+def get_recovery_cases(db: Session = Depends(get_db)):
+    return db.query(models.RecoveryCase).all()
+
+
+@app.get("/recovery/cases/{case_id}")
+def get_recovery_case(case_id: str, db: Session = Depends(get_db)):
     case = (
         db.query(models.RecoveryCase)
-        .filter(
-            models.RecoveryCase.case_id == case_id
-        )
+        .filter(models.RecoveryCase.case_id == case_id)
         .first()
     )
-
     if not case:
-        return {
-            "error": "Recovery case not found"
-        }
-
+        raise HTTPException(status_code=404, detail="Recovery case not found")
     return case
 
-@app.get("/audit/{case_id}")
-def get_audit_logs(
-    case_id: str,
-    db: Session = Depends(get_db)
-):
 
-    logs = (
+@app.get("/audit/{case_id}")
+def get_audit_logs(case_id: str, db: Session = Depends(get_db)):
+    return (
         db.query(models.AuditLog)
-        .filter(
-            models.AuditLog.case_id == case_id
-        )
+        .filter(models.AuditLog.case_id == case_id)
         .order_by(models.AuditLog.created_at)
         .all()
     )
 
-    return logs
-
 
 @app.post("/recovery/{case_id}/analyze")
-def analyze_recovery_case(
-    case_id: str,
-    db: Session = Depends(get_db)
-):
-
+def analyze_recovery_case(case_id: str, db: Session = Depends(get_db)):
     try:
+        return run_recovery_analysis(db=db, case_id=case_id)
+    except CaseNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except InvalidStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
-        result = run_recovery_analysis(
+
+@app.post("/recovery/{case_id}/review")
+def review_recovery_case(
+    case_id: str,
+    payload: HumanReviewDecision,
+    db: Session = Depends(get_db),
+):
+    try:
+        return resolve_human_review(
             db=db,
-            case_id=case_id
+            case_id=case_id,
+            decision=payload.decision,
+            notes=payload.notes,
         )
+    except CaseNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except InvalidStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
-        return result
 
-    except ValueError as e:
-
-        raise HTTPException(
-            status_code=404,
-            detail=str(e)
+@app.post("/webhooks/payment")
+def payment_webhook(
+    event: PaymentWebhookEvent,
+    db: Session = Depends(get_db),
+):
+    try:
+        return handle_payment_webhook(
+            db=db,
+            payment_id=event.payment_id,
+            status=event.status,
+            failure_reason=event.failure_reason,
         )
+    except CaseNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except InvalidStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
