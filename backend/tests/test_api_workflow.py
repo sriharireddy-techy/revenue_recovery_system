@@ -1,17 +1,26 @@
+import hashlib
+import hmac
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend import recovery_service
+from backend import action_tools, recovery_service
 from backend.database import Base
 from backend.main import app, get_db
 from backend.schemas import AIDecision
 
 
 @pytest.fixture()
-def client():
+def client(monkeypatch):
+    # Ensure tests run offline in simulation mode unless explicitly mocked.
+    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
+    monkeypatch.delenv("RAZORPAY_KEY_SECRET", raising=False)
+    monkeypatch.delenv("RAZORPAY_WEBHOOK_SECRET", raising=False)
+
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -150,3 +159,101 @@ def test_human_review_escalation_and_resolution(client, monkeypatch):
     assert reviewed.status_code == 200
     assert reviewed.json()["state"] == "ACTION_PENDING"
     assert reviewed.json()["action_result"]["status"] == "created"
+
+
+def test_razorpay_payment_link_persistence_and_signed_webhook(client, monkeypatch):
+    class FakePaymentLinkResource:
+        def create(self, payload):
+            assert payload["amount"] == 120000
+            assert payload["currency"] == "INR"
+            assert payload["reference_id"] == "pay_rzp_001"
+            return {
+                "id": "plink_rzp_123",
+                "short_url": "https://rzp.io/i/test123",
+                "status": "created",
+            }
+
+    class FakeRazorpayClient:
+        payment_link = FakePaymentLinkResource()
+
+    monkeypatch.setattr(
+        action_tools,
+        "_get_razorpay_client",
+        lambda: (FakeRazorpayClient(), "rzp_test_12345"),
+    )
+    monkeypatch.setattr(
+        recovery_service,
+        "analyze_payment",
+        lambda payment, history: AIDecision(
+            failure_type="temporary_failure",
+            action="CREATE_PAYMENT_LINK",
+            confidence=0.95,
+            reason="Temporary timeout.",
+        ),
+    )
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "test_webhook_secret")
+
+    ingest = client.post(
+        "/payment/failed",
+        json={
+            "payment_id": "pay_rzp_001",
+            "customer_id": "cust_rzp_001",
+            "amount": 1200,
+            "failure_reason": "network_timeout",
+            "attempt_count": 1,
+        },
+    )
+    case_id = ingest.json()["case_id"]
+
+    analyzed = client.post(f"/recovery/{case_id}/analyze")
+    assert analyzed.status_code == 200
+    action_result = analyzed.json()["action_result"]
+    assert action_result["mode"] == "razorpay_test"
+    assert action_result["payment_link_id"] == "plink_rzp_123"
+    assert action_result["payment_link_url"] == "https://rzp.io/i/test123"
+
+    case_row = client.get(f"/recovery/cases/{case_id}").json()
+    assert case_row["payment_link_id"] == "plink_rzp_123"
+    assert case_row["payment_link_url"] == "https://rzp.io/i/test123"
+
+    webhook_body = json.dumps(
+        {
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {
+                    "entity": {
+                        "id": "plink_rzp_123",
+                        "reference_id": "pay_rzp_001",
+                    }
+                }
+            },
+        }
+    )
+
+    bad_sig = client.post(
+        "/webhooks/razorpay",
+        content=webhook_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": "wrong_signature",
+        },
+    )
+    assert bad_sig.status_code == 400
+
+    valid_sig = hmac.new(
+        b"test_webhook_secret",
+        webhook_body.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    good_webhook = client.post(
+        "/webhooks/razorpay",
+        content=webhook_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Razorpay-Signature": valid_sig,
+        },
+    )
+    assert good_webhook.status_code == 200
+    assert good_webhook.json()["state"] == "CLOSED"
+    assert good_webhook.json()["last_result"] == "RECOVERED"
+

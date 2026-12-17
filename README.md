@@ -12,7 +12,7 @@ AI-assisted failed-payment recovery backend built with **FastAPI**, **SQLAlchemy
    - Enforces deterministic safety rules in `backend/policy.py` (`amount > 10000`, `attempt_count >= 2`, `confidence < 0.75`, `captured` or `previous_opt_out`).
    - Executes simulated recovery actions (`CREATE_PAYMENT_LINK` / `UPDATE_PAYMENT_METHOD`) and writes an `AI_DECISION` audit log.
 3. **Human Review (`POST /recovery/{case_id}/review`)**: Allows operators to approve a recovery action or close escalated `HUMAN_REVIEW` cases.
-4. **Payment Webhook (`POST /webhooks/payment`)**: Transitions `ACTION_PENDING` cases to `CLOSED` (`RECOVERED`) on `captured`, or escalates repeated failures.
+4. **Payment Webhooks (`POST /webhooks/payment` & `POST /webhooks/razorpay`)**: Transitions `ACTION_PENDING` cases to `CLOSED` (`RECOVERED`) on `captured`/`payment_link.paid`, or escalates repeated failures. `/webhooks/razorpay` verifies `X-Razorpay-Signature` using `RAZORPAY_WEBHOOK_SECRET`.
 
 ## Local Setup
 

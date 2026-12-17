@@ -25,6 +25,16 @@ def _target_state_for_action(final_action: str) -> str:
     return "ACTION_PENDING"
 
 
+def _apply_action_result(case: RecoveryCase, action_result: dict | None) -> None:
+    """Persist generated payment link metadata on the recovery case."""
+    if not action_result:
+        return
+    if "payment_link_id" in action_result:
+        case.payment_link_id = action_result["payment_link_id"]
+    if "payment_link_url" in action_result:
+        case.payment_link_url = action_result["payment_link_url"]
+
+
 def run_recovery_analysis(db: Session, case_id: str) -> dict:
     """Analyze a recovery case with AI + deterministic policy and enforce state transitions."""
     case = (
@@ -74,6 +84,7 @@ def run_recovery_analysis(db: Session, case_id: str) -> dict:
             amount=payment["amount"],
         )
 
+    _apply_action_result(case, action_result)
     case.recommended_action = decision.action
     case.confidence = decision.confidence
     case.last_result = final_action
@@ -154,6 +165,7 @@ def resolve_human_review(
         )
         transition_state(case, "CLOSED")
 
+    _apply_action_result(case, action_result)
     case.recommended_action = decision
     case.last_result = decision
     db.commit()
@@ -179,11 +191,29 @@ def resolve_human_review(
 
 def handle_payment_webhook(
     db: Session,
-    payment_id: str,
-    status: str,
+    payment_id: str | None = None,
+    status: str = "captured",
     failure_reason: str | None = None,
+    payment_link_id: str | None = None,
 ) -> dict:
     """Process a payment status webhook and close or update the active recovery case."""
+    case = None
+    if payment_link_id:
+        case = (
+            db.query(RecoveryCase)
+            .filter(
+                RecoveryCase.payment_link_id == payment_link_id,
+                RecoveryCase.state != "CLOSED",
+            )
+            .order_by(RecoveryCase.created_at.desc())
+            .first()
+        )
+        if case and not payment_id:
+            payment_id = case.payment_id
+
+    if not payment_id:
+        raise CaseNotFoundError("Payment not found")
+
     payment = (
         db.query(Payment)
         .filter(Payment.payment_id == payment_id)
@@ -198,15 +228,16 @@ def handle_payment_webhook(
         if failure_reason:
             payment.failure_reason = failure_reason
 
-    case = (
-        db.query(RecoveryCase)
-        .filter(
-            RecoveryCase.payment_id == payment_id,
-            RecoveryCase.state != "CLOSED",
+    if not case:
+        case = (
+            db.query(RecoveryCase)
+            .filter(
+                RecoveryCase.payment_id == payment_id,
+                RecoveryCase.state != "CLOSED",
+            )
+            .order_by(RecoveryCase.created_at.desc())
+            .first()
         )
-        .order_by(RecoveryCase.created_at.desc())
-        .first()
-    )
     if not case:
         db.commit()
         return {

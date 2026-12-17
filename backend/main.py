@@ -1,7 +1,11 @@
-from fastapi import Depends, FastAPI, HTTPException
+import json
+import os
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from backend import models
+from backend.action_tools import verify_razorpay_webhook_signature
 from backend.audit import add_audit_log
 from backend.case_service import generate_case_id
 from backend.database import Base, SessionLocal, engine
@@ -208,3 +212,77 @@ def payment_webhook(
         raise HTTPException(status_code=404, detail=str(exc))
     except InvalidStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/webhooks/razorpay")
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    if not webhook_secret:
+        raise HTTPException(
+            status_code=500,
+            detail="RAZORPAY_WEBHOOK_SECRET is not configured",
+        )
+
+    if not x_razorpay_signature:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing X-Razorpay-Signature header",
+        )
+
+    raw_body = (await request.body()).decode("utf-8")
+    if not verify_razorpay_webhook_signature(
+        raw_body=raw_body,
+        signature=x_razorpay_signature,
+        webhook_secret=webhook_secret,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Razorpay webhook signature",
+        )
+
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    event_name = payload.get("event")
+    event_payload = payload.get("payload", {})
+    payment_link_entity = event_payload.get("payment_link", {}).get("entity", {})
+    payment_entity = event_payload.get("payment", {}).get("entity", {})
+
+    payment_link_id = payment_link_entity.get("id")
+    payment_id = (
+        payment_link_entity.get("reference_id")
+        or payment_entity.get("notes", {}).get("payment_id")
+    )
+
+    if event_name in {"payment_link.paid", "payment.captured"}:
+        status = "captured"
+        failure_reason = None
+    elif event_name in {
+        "payment.failed",
+        "payment_link.expired",
+        "payment_link.cancelled",
+    }:
+        status = "failed"
+        failure_reason = payment_entity.get("error_description") or event_name
+    else:
+        return {"status": "ignored", "event": event_name}
+
+    try:
+        return handle_payment_webhook(
+            db=db,
+            payment_id=payment_id,
+            status=status,
+            failure_reason=failure_reason,
+            payment_link_id=payment_link_id,
+        )
+    except CaseNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except InvalidStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+

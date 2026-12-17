@@ -25,6 +25,8 @@ class RecoveryCase(Base):
     id = Column(Integer, primary_key=True, index=True)
     case_id = Column(String, unique=True, index=True)
     payment_id = Column(String, index=True)
+    payment_link_id = Column(String, nullable=True, index=True)
+    payment_link_url = Column(String, nullable=True)
     customer_id = Column(String, index=True)
     state = Column(String, default="FAILED")
     recommended_action = Column(String, nullable=True)
